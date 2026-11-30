@@ -739,6 +739,67 @@ def get_standings(tournament_id):
 
     return jsonify({'success': True, **standings})
 
+# Names a round the way players expect, e.g. "Final" instead of "Round 3"
+def round_name(round_number, total_rounds):
+    if round_number == total_rounds:
+        return 'Final'
+    if round_number == total_rounds - 1:
+        return 'Semifinal'
+    return f'Round {round_number}'
+
+# The logged in player's place in the bracket: their current match and opponent, or how their run ended.
+#   state is one of: 'not_in_bracket', 'waiting' (match set, opponent not decided yet), 'playing',
+#   'eliminated' or 'champion'
+@app.route("/api/my_match/<int:tournament_id>")
+@jwt_required()
+def my_match(tournament_id):
+    user_id = int(get_jwt_identity())
+
+    with closing(get_connection()) as connection:
+        cursor = connection.cursor()
+        if not get_tournament_row(cursor, tournament_id):
+            return fail('Tournament not found.', 404)
+
+        cursor.execute('SELECT MAX(round_number) FROM Matches WHERE tournament_id = ?', (tournament_id,))
+        total_rounds = cursor.fetchone()[0] or 0
+
+        # The furthest match the player has reached is the one that says where they are now
+        cursor.execute('''
+            SELECT * FROM Matches
+            WHERE tournament_id = ? AND (player_1_id = ? OR player_2_id = ?)
+            ORDER BY round_number DESC
+            LIMIT 1
+        ''', (tournament_id, user_id, user_id))
+        match = cursor.fetchone()
+
+        if not match:
+            return jsonify({'success': True, 'state': 'not_in_bracket'})
+
+        opponent_id = match['player_2_id'] if match['player_1_id'] == user_id else match['player_1_id']
+        opponent = None
+        if opponent_id is not None:
+            cursor.execute('SELECT username FROM Users WHERE user_id = ?', (opponent_id,))
+            row = cursor.fetchone()
+            opponent = {'user_id': opponent_id, 'username': row['username'] if row else 'Unknown'}
+
+    if match['winner_id'] is None:
+        state = 'playing' if opponent else 'waiting'
+    elif match['winner_id'] == user_id:
+        # Winners are moved into their next match, so a won match here should be the final.
+        # If it isn't, the next match just hasn't got them yet, so they're still waiting.
+        state = 'champion' if match['next_match'] is None else 'waiting'
+    else:
+        state = 'eliminated'
+
+    return jsonify({
+        'success': True,
+        'state': state,
+        'match_number': match['match_number'],
+        'round_number': match['round_number'],
+        'round_name': round_name(match['round_number'], total_rounds),
+        'opponent': opponent,
+    })
+
 ###################################
 # REGISTRATION APIS
 ###################################

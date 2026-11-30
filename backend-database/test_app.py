@@ -195,6 +195,55 @@ class StandingsTests(BackendTestCase):
         self.assertEqual(rounds, sorted(rounds, reverse=True))
 
 
+class MyMatchTests(BackendTestCase):
+    def setUp(self):
+        super().setUp()
+        self.host = self.make_user('host')
+        self.players = [self.make_user('player' + str(i)) for i in range(4)]
+        self.tournament = self.make_tournament(self.host, 4, self.players, started=True)
+
+    def my_match(self, user_id):
+        response = self.client.get(f'/api/my_match/{self.tournament}', headers=self.auth(user_id))
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()
+
+    def declare(self, match, winner_id):
+        self.client.post(f"/api/declare_winner/{self.tournament}/{match['match_number']}/{winner_id}", headers=self.auth(self.host))
+
+    def test_needs_login(self):
+        self.assertEqual(self.client.get(f'/api/my_match/{self.tournament}').status_code, 401)
+
+    def test_host_is_not_in_bracket(self):
+        self.assertEqual(self.my_match(self.host)['state'], 'not_in_bracket')
+
+    def test_first_match_shows_opponent(self):
+        match = self.playable_match(self.tournament)
+        result = self.my_match(match['player_1_id'])
+        self.assertEqual(result['state'], 'playing')
+        self.assertEqual(result['match_number'], match['match_number'])
+        self.assertEqual(result['round_name'], 'Semifinal')
+        self.assertEqual(result['opponent']['user_id'], match['player_2_id'])
+
+    def test_full_run(self):
+        first = self.playable_match(self.tournament)
+        winner, loser = first['player_1_id'], first['player_2_id']
+        self.declare(first, winner)
+
+        self.assertEqual(self.my_match(loser)['state'], 'eliminated')
+        self.assertEqual(self.my_match(loser)['opponent']['user_id'], winner)
+
+        # The other semifinal isn't decided, so the winner is in the final without an opponent yet
+        waiting = self.my_match(winner)
+        self.assertEqual((waiting['state'], waiting['round_name']), ('waiting', 'Final'))
+
+        other_semifinal = self.playable_match(self.tournament)
+        self.declare(other_semifinal, other_semifinal['player_1_id'])
+        self.assertEqual(self.my_match(winner)['state'], 'playing')
+
+        self.declare(self.playable_match(self.tournament), winner)  # the final
+        self.assertEqual(self.my_match(winner)['state'], 'champion')
+
+
 class HostActionTests(BackendTestCase):
     def setUp(self):
         super().setUp()

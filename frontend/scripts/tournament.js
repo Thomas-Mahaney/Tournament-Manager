@@ -4,6 +4,9 @@ function loadTournament() {
     const id = params.get('id')
     const details = document.getElementById('tournament-details')
 
+    // Registering or withdrawing reloads this page's data, which can change the player's match
+    loadMyMatch()
+
     const tournamentRequest = fetch(API_URL + '/api/get_tournament/' + id)
     .then(response => {
         // Backend sends a 404 if the tournament doesn't exist
@@ -42,6 +45,40 @@ function loadTournament() {
         document.getElementById('tournament-title').innerText = 'Tournament not found.'
         console.error(error)
     })
+}
+
+// Tells a logged in player where they are in the bracket: who they play next, or how their run ended
+function loadMyMatch() {
+    const id = new URLSearchParams(window.location.search).get('id')
+    const section = document.getElementById('my-match')
+    const text = document.getElementById('my-match-text')
+
+    if (!isLoggedIn()) {
+        section.hidden = true
+        return
+    }
+
+    authFetch('/api/my_match/' + id)
+    .then(result => {
+        // Hidden for anyone not seated in the bracket (not signed up, waitlisted, or the host)
+        if (!result.ok || result.data.state == 'not_in_bracket') {
+            section.hidden = true
+            return
+        }
+
+        const match = result.data
+        if (match.state == 'playing') {
+            text.innerText = match.round_name + ' (match ' + match.match_number + ') vs ' + match.opponent.username
+        } else if (match.state == 'waiting') {
+            text.innerText = match.round_name + ' (match ' + match.match_number + '), opponent not decided yet'
+        } else if (match.state == 'eliminated') {
+            text.innerText = 'Knocked out in the ' + match.round_name + ' by ' + match.opponent.username
+        } else if (match.state == 'champion') {
+            text.innerText = 'You won the tournament!'
+        }
+        section.hidden = false
+    })
+    .catch(error => console.error(error))
 }
 
 // Shows the champion and how far each player got, once the tournament has started
