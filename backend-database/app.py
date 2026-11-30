@@ -739,6 +739,39 @@ def get_standings(tournament_id):
 
     return jsonify({'success': True, **standings})
 
+# Read-only bracket for the public bracket page: every match with player names filled in
+@app.route("/api/get_bracket/<int:tournament_id>")
+def get_bracket(tournament_id):
+    with closing(get_connection()) as connection:
+        cursor = connection.cursor()
+        tournament = get_tournament_row(cursor, tournament_id)
+        if not tournament:
+            return fail('Tournament not found.', 404)
+
+        cursor.execute('''
+            SELECT Matches.match_number, Matches.round_number, Matches.next_match,
+                Matches.player_1_id, p1.username AS player_1_name,
+                Matches.player_2_id, p2.username AS player_2_name,
+                Matches.winner_id, w.username AS winner_name
+            FROM Matches
+            LEFT JOIN Users p1 ON p1.user_id = Matches.player_1_id
+            LEFT JOIN Users p2 ON p2.user_id = Matches.player_2_id
+            LEFT JOIN Users w ON w.user_id = Matches.winner_id
+            WHERE Matches.tournament_id = ?
+            ORDER BY Matches.match_number
+        ''', (tournament_id,))
+        matches = get_results(cursor.fetchall())
+
+    total_rounds = max((match['round_number'] for match in matches), default=0)
+    for match in matches:
+        match['round_name'] = round_name(match['round_number'], total_rounds)
+
+    return jsonify({
+        'success': True,
+        'tournament': {key: tournament[key] for key in ('tournament_id', 'title', 'start_time', 'player_cap')},
+        'matches': matches,
+    })
+
 # Names a round the way players expect, e.g. "Final" instead of "Round 3"
 def round_name(round_number, total_rounds):
     if round_number == total_rounds:

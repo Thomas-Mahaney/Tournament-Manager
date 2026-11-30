@@ -127,6 +127,9 @@ window.onload = function() {
     loadTournament()
     loadStandings()
 }
+document.getElementById('bracket-link').onclick = function() {
+    location.href = 'bracket.html?id=' + new URLSearchParams(window.location.search).get('id')
+}
 document.getElementById('back-link').onclick = function() {
     location.href = sessionStorage.getItem('last_page') || '/'
 }

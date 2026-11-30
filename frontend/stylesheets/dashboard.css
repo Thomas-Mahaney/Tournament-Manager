@@ -59,6 +59,11 @@ table {
     background-color: white;
 }
 
+/* The logged in player's own name on the public bracket page */
+.match .me {
+    background-color: #fff3b0;
+}
+
 #tourney-winner {
     background-color: #00fa9a;
     font-weight: bold;

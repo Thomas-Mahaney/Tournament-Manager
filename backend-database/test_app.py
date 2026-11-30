@@ -195,6 +195,32 @@ class StandingsTests(BackendTestCase):
         self.assertEqual(rounds, sorted(rounds, reverse=True))
 
 
+class BracketPageTests(BackendTestCase):
+    def test_bracket_has_names_and_round_names(self):
+        host = self.make_user('host')
+        players = [self.make_user('player' + str(i)) for i in range(5)]
+        tournament_id = self.make_tournament(host, 5, players, started=True)
+
+        match = self.playable_match(tournament_id)
+        self.client.post(f"/api/declare_winner/{tournament_id}/{match['match_number']}/{match['player_1_id']}", headers=self.auth(host))
+
+        response = self.client.get(f'/api/get_bracket/{tournament_id}')
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+
+        self.assertEqual(data['tournament']['player_cap'], 5)
+        self.assertNotIn('host_user_id', data['tournament'])
+        self.assertEqual(len(data['matches']), 4)
+        self.assertEqual([m['round_name'] for m in data['matches']], ['Round 1', 'Semifinal', 'Semifinal', 'Final'])
+
+        decided = next(m for m in data['matches'] if m['match_number'] == match['match_number'])
+        self.assertEqual(decided['player_1_name'], decided['winner_name'])
+        self.assertIsNotNone(decided['player_2_name'])
+
+    def test_missing_tournament(self):
+        self.assertEqual(self.client.get('/api/get_bracket/999').status_code, 404)
+
+
 class MyMatchTests(BackendTestCase):
     def setUp(self):
         super().setUp()

@@ -12,6 +12,7 @@ Additionally, players are free to browse upcoming tournaments and register for o
 - **Brackets:** a single-elimination bracket is built when a tournament is created, with byes for player caps that aren't a power of 2. Players are seated as they register.
 - **Host dashboard:** view the bracket, registered players and waitlist. Before the start, hosts can swap or remove players. After the start, they declare match winners, and winners move into their next match.
 - **Standings:** the tournament page shows how far each player got, and the champion once the final is decided.
+- **For players:** the tournament page shows your current match and opponent, and anyone can open a read-only view of the bracket.
 
 ## Running locally
 
@@ -38,6 +39,8 @@ All routes start with `/api`. Routes marked 🔒 need a login token, and dashboa
 | GET | `/get_filter_options` | Values for the filter dropdowns |
 | GET | `/get_tournament/<id>` | One tournament's details |
 | GET | `/get_standings/<id>` | Status (upcoming, in progress, complete), champion and standings |
+| GET | `/get_bracket/<id>` | Every match with player names, for the public bracket page |
+| GET 🔒 | `/my_match/<id>` | The logged in player's current match and opponent, or how their run ended |
 | POST 🔒 | `/create_tournament`, `/edit_tournament/<id>` | Create / edit a tournament |
 | POST 🔒 | `/register/<id>`, `/withdraw/<id>` | Join / leave a tournament |
 | GET 🔒 | `/my_registrations` | The user's status in each tournament they joined |
