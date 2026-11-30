@@ -195,6 +195,193 @@ class StandingsTests(BackendTestCase):
         self.assertEqual(rounds, sorted(rounds, reverse=True))
 
 
+def form_time(hours_from_now):
+    return (datetime.datetime.now() + datetime.timedelta(hours=hours_from_now)).strftime('%Y-%m-%dT%H:%M')
+
+
+# The server side of the Phase 4 test case matrix, one test per case (TC-XX).
+# Cases that are only about what the page shows (button text, greyed out buttons) are checked in the browser instead.
+class PhaseFourMatrixTests(BackendTestCase):
+    def setUp(self):
+        super().setUp()
+        self.host = self.make_user('host')
+
+    def tournament_form(self, **changes):
+        form = {'title': 'Friday Chess', 'game': 'Chess', 'skill_level': 'Beginner', 'player_cap': '2',
+                'start_time': form_time(48), 'deadline': form_time(24)}
+        form.update(changes)
+        return form
+
+    def create(self, **changes):
+        return self.client.post('/api/create_tournament', data=self.tournament_form(**changes), headers=self.auth(self.host))
+
+    # A tournament that starts in start_hours, with registration closing in deadline_hours
+    def open_tournament(self, player_cap, start_hours=48, deadline_hours=24):
+        start = (datetime.datetime.now() + datetime.timedelta(hours=start_hours)).strftime(backend.TIME_FORMAT)
+        deadline = (datetime.datetime.now() + datetime.timedelta(hours=deadline_hours)).strftime(backend.TIME_FORMAT)
+        with self.connect() as connection:
+            cursor = connection.cursor()
+            cursor.execute('''
+                INSERT INTO Tournament (host_user_id, title, game, skill_level, start_time, deadline, player_cap)
+                VALUES (?, 'Test', 'Chess', 'Beginner', ?, ?, ?)
+            ''', (self.host, start, deadline, player_cap))
+            tournament_id = cursor.lastrowid
+            backend.create_matches(cursor, tournament_id, player_cap)
+        return tournament_id
+
+    def register(self, tournament_id, user_id):
+        return self.client.post(f'/api/register/{tournament_id}', headers=self.auth(user_id))
+
+    def tournament(self, tournament_id):
+        return self.client.get(f'/api/get_tournament/{tournament_id}').get_json()
+
+    def test_tc01_login_valid(self):
+        self.client.post('/api/signup', data={'username': 'alice', 'password': 'secret1'})
+        result = self.client.post('/api/login', data={'username': 'alice', 'password': 'secret1'}).get_json()
+        self.assertTrue(result['success'])
+        self.assertIn('access_token', result)
+
+    def test_tc02_login_wrong_password(self):
+        self.client.post('/api/signup', data={'username': 'alice', 'password': 'secret1'})
+        result = self.client.post('/api/login', data={'username': 'alice', 'password': 'wrong'}).get_json()
+        self.assertFalse(result['success'])
+        self.assertEqual(result['msg'], 'Invalid username or password.')
+        self.assertNotIn('access_token', result)
+
+    def test_tc03_signup_existing_username(self):
+        self.client.post('/api/signup', data={'username': 'alice', 'password': 'secret1'})
+        result = self.client.post('/api/signup', data={'username': 'alice', 'password': 'other'}).get_json()
+        self.assertEqual(result['msg'], 'Username is already taken.')
+        with self.connect() as connection:
+            count = connection.execute("SELECT COUNT(*) FROM Users WHERE username = 'alice'").fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_tc04_create_valid(self):
+        response = self.create()
+        self.assertEqual(response.status_code, 201)
+        tournament = self.tournament(response.get_json()['tournament_id'])
+        self.assertEqual((tournament['registered_count'], tournament['player_cap']), (0, 2))
+
+    def test_tc05_required_fields(self):
+        response = self.create(title='')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json()['msg'], 'Title is required.')
+
+    def test_tc06_deadline_after_start(self):
+        response = self.create(deadline=form_time(72))
+        self.assertEqual(response.get_json()['msg'], 'Registration deadline must be before the start time.')
+
+    def test_tc07_bad_player_cap(self):
+        self.assertEqual(self.create(player_cap='1').get_json()['msg'], 'Player cap must be between 2 and 256')
+        self.assertEqual(self.create(player_cap='abc').get_json()['msg'], 'Player cap must be a whole number.')
+
+    def test_tc08_start_in_past(self):
+        response = self.create(start_time=form_time(-24), deadline=form_time(-48))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json()['msg'], 'Start time must be in the future.')
+
+    def test_tc09_create_not_logged_in(self):
+        response = self.client.post('/api/create_tournament', data=self.tournament_form())
+        self.assertEqual(response.status_code, 401)
+        with self.connect() as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM Tournament').fetchone()[0], 0)
+
+    def test_tc10_register_open_slot(self):
+        tournament_id = self.open_tournament(2)
+        result = self.register(tournament_id, self.make_user('p1')).get_json()
+        self.assertEqual(result['status'], 'registered')
+        self.assertEqual(self.tournament(tournament_id)['registered_count'], 1)
+
+    def test_tc11_register_full_goes_to_waitlist(self):
+        tournament_id = self.open_tournament(2)
+        self.register(tournament_id, self.make_user('p1'))
+        self.register(tournament_id, self.make_user('p2'))
+        result = self.register(tournament_id, self.make_user('p3')).get_json()
+        self.assertEqual((result['status'], result['position']), ('waitlisted', 1))
+        self.assertEqual(self.tournament(tournament_id)['waitlist_count'], 1)
+
+    def test_tc12_withdraw_promotes_waitlist(self):
+        tournament_id = self.open_tournament(2)
+        p1, p2, p3 = self.make_user('p1'), self.make_user('p2'), self.make_user('p3')
+        for user_id in (p1, p2, p3):
+            self.register(tournament_id, user_id)
+
+        result = self.client.post(f'/api/withdraw/{tournament_id}', headers=self.auth(p1)).get_json()
+        self.assertEqual(result['promoted'], 1)
+        with self.connect() as connection:
+            statuses = dict(connection.execute('SELECT user_id, status FROM Participants WHERE tournament_id = ?', (tournament_id,)).fetchall())
+        self.assertEqual(statuses, {p1: 'withdrawn', p2: 'registered', p3: 'registered'})
+
+    def test_tc13_withdraw_after_cutoff(self):
+        tournament_id = self.open_tournament(2, start_hours=1, deadline_hours=0.5)
+        player = self.make_user('p1')
+        self.register(tournament_id, player)
+        response = self.client.post(f'/api/withdraw/{tournament_id}', headers=self.auth(player))
+        self.assertEqual(response.get_json()['msg'], 'Withdrawals close 2 hours before the tournament starts.')
+
+    def test_tc14_register_after_deadline(self):
+        tournament_id = self.open_tournament(2, start_hours=48, deadline_hours=-1)
+        response = self.register(tournament_id, self.make_user('p1'))
+        self.assertEqual(response.get_json()['msg'], 'Registration for this tournament has closed.')
+
+    def test_tc15_register_twice(self):
+        tournament_id = self.open_tournament(2)
+        player = self.make_user('p1')
+        self.register(tournament_id, player)
+        response = self.register(tournament_id, player)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()['msg'], 'You are already signed up for this tournament.')
+
+    def test_tc16_more_players_than_spots(self):
+        tournament_id = self.open_tournament(3)
+        results = [self.register(tournament_id, self.make_user('p' + str(i))).get_json() for i in range(6)]
+        self.assertEqual([r['status'] for r in results], ['registered'] * 3 + ['waitlisted'] * 3)
+        self.assertEqual([r['position'] for r in results[3:]], [1, 2, 3])
+
+    def test_tc17_host_cannot_join_own(self):
+        tournament_id = self.open_tournament(2)
+        self.assertEqual(self.register(tournament_id, self.host).get_json()['msg'], 'Cannot join tournament you own.')
+
+    def test_tc18_search_and_filter(self):
+        self.create(title='Friday Chess', game='Chess')
+        self.create(title='Saturday Smash', game='Smash')
+        titles = lambda query: [t['title'] for t in self.client.get('/api/get_tournaments/1' + query).get_json()]
+        self.assertEqual(titles('?search=friday'), ['Friday Chess'])
+        self.assertEqual(titles('?game=smash'), ['Saturday Smash'])
+        self.assertEqual(titles('?search=friday&game=smash'), [])
+
+    def test_tc20_sort_and_open_spots(self):
+        later = self.create(title='Later', start_time=form_time(96), deadline=form_time(72)).get_json()['tournament_id']
+        self.create(title='Sooner')
+        newest = self.create(title='Newest', start_time=form_time(200), deadline=form_time(100))
+        titles = lambda query: [t['title'] for t in self.client.get('/api/get_tournaments/1' + query).get_json()]
+        self.assertEqual(titles('?sort=start'), ['Sooner', 'Later', 'Newest'])
+        self.assertEqual(titles('?sort=newest'), ['Newest', 'Sooner', 'Later'])
+
+        # Fill "Later" (cap 2) so it drops out of the open spots filter
+        self.register(later, self.make_user('p1'))
+        self.register(later, self.make_user('p2'))
+        self.assertNotIn('Later', titles('?has_spots=true'))
+
+    def test_tc21_dashboard_lists_in_order(self):
+        tournament_id = self.open_tournament(2)
+        names = ['p1', 'p2', 'p3', 'p4']
+        for name in names:
+            self.register(tournament_id, self.make_user(name))
+        participants = self.client.get(f'/api/get_dashboard_data/{tournament_id}', headers=self.auth(self.host)).get_json()['participants']
+        self.assertEqual([p['username'] for p in participants], names)
+        self.assertEqual([p['status'] for p in participants], ['registered', 'registered', 'waitlisted', 'waitlisted'])
+
+    def test_tc25_cap_below_registered(self):
+        tournament_id = self.create(player_cap='4').get_json()['tournament_id']
+        for name in ('p1', 'p2', 'p3'):
+            self.register(tournament_id, self.make_user(name))
+        response = self.client.post(f'/api/edit_tournament/{tournament_id}', data=self.tournament_form(player_cap='2'),
+                                    headers=self.auth(self.host))
+        self.assertEqual(response.get_json()['msg'], "Player cap can't be lower than the 3 players already registered.")
+        self.assertEqual(self.tournament(tournament_id)['player_cap'], 4)
+
+
 class BracketPageTests(BackendTestCase):
     def test_bracket_has_names_and_round_names(self):
         host = self.make_user('host')

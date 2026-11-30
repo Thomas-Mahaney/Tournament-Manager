@@ -493,6 +493,7 @@ def signup():
     cursor.execute("SELECT username FROM Users WHERE username = ?", (username,))
     user = cursor.fetchone()
     if user:
+        connection.close()
         return {'success': False, 'msg': 'Username is already taken.'}
 
     # Create new account if user doesn't exist
@@ -523,6 +524,7 @@ def login():
     # Attempt to get user
     cursor.execute("SELECT user_id, username, password FROM Users WHERE username = ?", (username,))
     user = cursor.fetchone()
+    connection.close()
 
     # Check if user exists and password is correct.
     if user and check_password_hash(user['password'], password):
@@ -531,7 +533,6 @@ def login():
         access_token = create_access_token(identity=str(user['user_id']))
         return {'success': True, 'access_token': access_token}
 
-    connection.close()
     # Login failed. Return false so frontend can respond appropriately.
     return {'success': False, 'msg': 'Invalid username or password.'}
 
