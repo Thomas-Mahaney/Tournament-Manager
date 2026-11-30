@@ -44,13 +44,52 @@ function loadTournament() {
     })
 }
 
+// Shows the champion and how far each player got, once the tournament has started
+function loadStandings() {
+    const id = new URLSearchParams(window.location.search).get('id')
+    const section = document.getElementById('standings')
+    const list = document.getElementById('standings-list')
+
+    fetch(API_URL + '/api/get_standings/' + id)
+    .then(response => response.ok ? response.json() : null)
+    .then(data => {
+        // Nothing to show before the tournament starts
+        if (!data || data.status == 'upcoming') {
+            section.hidden = true
+            return
+        }
+
+        document.getElementById('standings-title').innerText =
+            data.status == 'complete' ? 'Final Standings' : 'Standings (in progress)'
+
+        list.replaceChildren()
+        for (const player of data.standings) {
+            let result = 'Still in'
+            if (data.champion && player.user_id == data.champion.user_id) {
+                result = 'Champion'
+            } else if (player.eliminated_round) {
+                result = 'Out in round ' + player.eliminated_round
+            }
+
+            const item = document.createElement('li')
+            item.textContent = player.username + ': ' + result + ' (' + player.wins + (player.wins == 1 ? ' win)' : ' wins)')
+            list.appendChild(item)
+        }
+        section.hidden = false
+    })
+    .catch(error => console.error(error))
+}
+
 // If we came from the tournament list, go back to the same page and filters the user had
 const backLink = document.getElementById('back-link')
 if (document.referrer.includes('index.html')) {
     backLink.href = document.referrer
 }
 
-window.onload = loadTournament
+window.onload = function() {
+    loadTournament()
+    loadStandings()
+}
 document.getElementById('back-link').onclick = function() {
     location.href = sessionStorage.getItem('last_page') || '/'
 }

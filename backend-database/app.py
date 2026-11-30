@@ -379,6 +379,63 @@ def get_participants(cursor, tournament_id):
     ''', (tournament_id,))
     return get_results(cursor.fetchall())
 
+# Works out where a tournament is at (upcoming, in progress or complete), who won, and how far each player got.
+# The final is the only match with no next match, so the tournament is over once that match has a winner.
+def build_standings(cursor, tournament):
+    tournament_id = tournament['tournament_id']
+
+    cursor.execute('SELECT * FROM Matches WHERE tournament_id = ? ORDER BY match_number', (tournament_id,))
+    matches = cursor.fetchall()
+    final = next((match for match in matches if match['next_match'] is None), None)
+    champion_id = final['winner_id'] if final else None
+
+    if champion_id:
+        status = 'complete'
+    elif datetime.datetime.now() < from_db_time(tournament['start_time']):
+        status = 'upcoming'
+    else:
+        status = 'in_progress'
+
+    # Only confirmed players are in the bracket, so the waitlist is left out
+    cursor.execute('''
+        SELECT Participants.user_id, Users.username FROM Participants
+        JOIN Users ON Participants.user_id = Users.user_id
+        WHERE tournament_id = ? AND status = 'registered'
+    ''', (tournament_id,))
+    players = {row['user_id']: {'user_id': row['user_id'], 'username': row['username'], 'wins': 0, 'eliminated_round': None}
+               for row in cursor.fetchall()}
+
+    # Count wins, and note the round each player lost in
+    for match in matches:
+        winner_id = match['winner_id']
+        if winner_id is None:
+            continue
+        if winner_id in players:
+            players[winner_id]['wins'] += 1
+        for player_id in (match['player_1_id'], match['player_2_id']):
+            if player_id is not None and player_id != winner_id and player_id in players:
+                players[player_id]['eliminated_round'] = match['round_number']
+
+    # Champion first, then players still in (most wins first), then everyone knocked out (latest round first)
+    def sort_key(player):
+        if player['user_id'] == champion_id:
+            return (0, 0, 0, player['username'])
+        if player['eliminated_round'] is None:
+            return (1, -player['wins'], 0, player['username'])
+        return (2, -player['eliminated_round'], -player['wins'], player['username'])
+    standings = sorted(players.values(), key=sort_key)
+
+    champion = None
+    if champion_id in players:
+        champion = {'user_id': champion_id, 'username': players[champion_id]['username']}
+
+    return {
+        'status': status,
+        'champion': champion,
+        'rounds': max((match['round_number'] for match in matches), default=0),
+        'standings': standings,
+    }
+
 # Withdraws user from tournament.
 # Separated from API so it can be used by withdraw and remove_particpant APIs
 def withdraw_user(tournament_id, user_id):
@@ -669,6 +726,18 @@ def get_tournament(tournament_id):
     if result is None:
         return {'error': 'Tournament not found'}, 404
     return jsonify(dict(result))
+
+# Tournament status, champion and how far each player got. Public, so players can follow along too.
+@app.route("/api/get_standings/<int:tournament_id>")
+def get_standings(tournament_id):
+    with closing(get_connection()) as connection:
+        cursor = connection.cursor()
+        tournament = get_tournament_row(cursor, tournament_id)
+        if not tournament:
+            return fail('Tournament not found.', 404)
+        standings = build_standings(cursor, tournament)
+
+    return jsonify({'success': True, **standings})
 
 ###################################
 # REGISTRATION APIS
