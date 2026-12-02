@@ -52,6 +52,10 @@ th {
     border-bottom: 1px solid #c0c0c0;
 }
 
+.zoom {
+    zoom: var(--zoom-level);
+}
+
 table {
     border: 2px solid #c0c0c0;
     margin: 10px 5% 10px 5%;
@@ -82,4 +86,15 @@ table {
 
 .container {
     text-align: center;
+}
+
+#zoom-div {
+    display: flex;
+    flex-flow: row;
+    align-items: center;
+    justify-content: flex-end;
+    height: 50px;
+    background-color: white;
+    border: 2px solid #c0c0c0;
+    padding: 0 20px;
 }

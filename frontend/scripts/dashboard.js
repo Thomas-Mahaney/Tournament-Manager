@@ -8,6 +8,8 @@ const swap = document.getElementById('swap')
 const remove = document.getElementById('remove')
 const edit = document.getElementById('edit')
 const tourney_winner = document.getElementById('tourney-winner')
+const zoom_slider = document.getElementById('zoom')
+const zoom_class = document.querySelector('.zoom')
 
 var selection_enabled = false
 
@@ -407,6 +409,12 @@ remove.onclick = function() {
     } else {
         enableRemovePlayer()
     }
+}
+
+zoom_slider.oninput = function() {
+    console.log("Zoom changed")
+    const zoom_level = zoom_slider.value / 100
+    zoom_class.style.setProperty('--zoom-level', zoom_level)
 }
 
 // Opens the page for editing this tournament

@@ -29,11 +29,18 @@
                 </div>
             </div>
             
+            <div class="center">
+                <div id="zoom-div">
+                    <label for="zoom">Bracket Zoom:</label>
+                    <input type="range" min="25" max="100" value="100" id="zoom">
+                </div>
+            </div>
+
             <table class="center">
                 <tr id="Rounds">
                     <th id="winner-header">Winner</th>
                 </tr>
-                <tr id="tournament-matches">
+                <tr id="tournament-matches" class="zoom">
                     <td>
                         <div id="tourney-winner" class="match">&nbsp</div>
                     </td>
