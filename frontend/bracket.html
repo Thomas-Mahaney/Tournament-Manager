@@ -1,0 +1,33 @@
+<!-- Public, read-only view of a tournament's bracket -->
+
+<!DOCTYPE html>
+
+<html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta http-equiv='cache-control' content='no-cache'>
+        <title>Bracket</title>
+        <link rel="stylesheet" href="stylesheets/style.css">
+        <link rel="stylesheet" href="stylesheets/dashboard.css">
+    </head>
+
+    <body>
+        <div id="info">
+            <h1 id="tournament-title">Loading...</h1>
+            <h3 id="start-time"></h3>
+            <div class="center buttons">
+                <button id="back">&larr; Back</button>
+            </div>
+        </div>
+
+        <p id="bracket-message" class="center" hidden></p>
+
+        <table id="bracket" class="center" hidden>
+            <tr id="round-headers"></tr>
+            <tr id="round-columns"></tr>
+        </table>
+    </body>
+
+    <script src="scripts/common.js"></script>
+    <script src="scripts/bracket.js"></script>
+</html>

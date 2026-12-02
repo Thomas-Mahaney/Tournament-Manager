@@ -3,7 +3,7 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt
 from werkzeug.security import generate_password_hash, check_password_hash
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 from dotenv import load_dotenv
 import sqlite3
 import datetime
@@ -368,6 +368,74 @@ def is_in_tournament(user_id, tournament_id):
         return True
     return False
 
+# Everyone in a tournament who hasn't withdrawn, with their usernames, in sign up order
+def get_participants(cursor, tournament_id):
+    cursor.execute('''
+        SELECT Participants.*, Users.username FROM Participants
+        JOIN Users ON Participants.user_id = Users.user_id
+        WHERE tournament_id = ?
+        AND status <> 'withdrawn'
+        ORDER BY registration_time ASC
+    ''', (tournament_id,))
+    return get_results(cursor.fetchall())
+
+# Works out where a tournament is at (upcoming, in progress or complete), who won, and how far each player got.
+# The final is the only match with no next match, so the tournament is over once that match has a winner.
+def build_standings(cursor, tournament):
+    tournament_id = tournament['tournament_id']
+
+    cursor.execute('SELECT * FROM Matches WHERE tournament_id = ? ORDER BY match_number', (tournament_id,))
+    matches = cursor.fetchall()
+    final = next((match for match in matches if match['next_match'] is None), None)
+    champion_id = final['winner_id'] if final else None
+
+    if champion_id:
+        status = 'complete'
+    elif datetime.datetime.now() < from_db_time(tournament['start_time']):
+        status = 'upcoming'
+    else:
+        status = 'in_progress'
+
+    # Only confirmed players are in the bracket, so the waitlist is left out
+    cursor.execute('''
+        SELECT Participants.user_id, Users.username FROM Participants
+        JOIN Users ON Participants.user_id = Users.user_id
+        WHERE tournament_id = ? AND status = 'registered'
+    ''', (tournament_id,))
+    players = {row['user_id']: {'user_id': row['user_id'], 'username': row['username'], 'wins': 0, 'eliminated_round': None}
+               for row in cursor.fetchall()}
+
+    # Count wins, and note the round each player lost in
+    for match in matches:
+        winner_id = match['winner_id']
+        if winner_id is None:
+            continue
+        if winner_id in players:
+            players[winner_id]['wins'] += 1
+        for player_id in (match['player_1_id'], match['player_2_id']):
+            if player_id is not None and player_id != winner_id and player_id in players:
+                players[player_id]['eliminated_round'] = match['round_number']
+
+    # Champion first, then players still in (most wins first), then everyone knocked out (latest round first)
+    def sort_key(player):
+        if player['user_id'] == champion_id:
+            return (0, 0, 0, player['username'])
+        if player['eliminated_round'] is None:
+            return (1, -player['wins'], 0, player['username'])
+        return (2, -player['eliminated_round'], -player['wins'], player['username'])
+    standings = sorted(players.values(), key=sort_key)
+
+    champion = None
+    if champion_id in players:
+        champion = {'user_id': champion_id, 'username': players[champion_id]['username']}
+
+    return {
+        'status': status,
+        'champion': champion,
+        'rounds': max((match['round_number'] for match in matches), default=0),
+        'standings': standings,
+    }
+
 # Withdraws user from tournament.
 # Separated from API so it can be used by withdraw and remove_particpant APIs
 def withdraw_user(tournament_id, user_id):
@@ -425,6 +493,7 @@ def signup():
     cursor.execute("SELECT username FROM Users WHERE username = ?", (username,))
     user = cursor.fetchone()
     if user:
+        connection.close()
         return {'success': False, 'msg': 'Username is already taken.'}
 
     # Create new account if user doesn't exist
@@ -455,6 +524,7 @@ def login():
     # Attempt to get user
     cursor.execute("SELECT user_id, username, password FROM Users WHERE username = ?", (username,))
     user = cursor.fetchone()
+    connection.close()
 
     # Check if user exists and password is correct.
     if user and check_password_hash(user['password'], password):
@@ -463,7 +533,6 @@ def login():
         access_token = create_access_token(identity=str(user['user_id']))
         return {'success': True, 'access_token': access_token}
 
-    connection.close()
     # Login failed. Return false so frontend can respond appropriately.
     return {'success': False, 'msg': 'Invalid username or password.'}
 
@@ -659,6 +728,112 @@ def get_tournament(tournament_id):
         return {'error': 'Tournament not found'}, 404
     return jsonify(dict(result))
 
+# Tournament status, champion and how far each player got. Public, so players can follow along too.
+@app.route("/api/get_standings/<int:tournament_id>")
+def get_standings(tournament_id):
+    with closing(get_connection()) as connection:
+        cursor = connection.cursor()
+        tournament = get_tournament_row(cursor, tournament_id)
+        if not tournament:
+            return fail('Tournament not found.', 404)
+        standings = build_standings(cursor, tournament)
+
+    return jsonify({'success': True, **standings})
+
+# Read-only bracket for the public bracket page: every match with player names filled in
+@app.route("/api/get_bracket/<int:tournament_id>")
+def get_bracket(tournament_id):
+    with closing(get_connection()) as connection:
+        cursor = connection.cursor()
+        tournament = get_tournament_row(cursor, tournament_id)
+        if not tournament:
+            return fail('Tournament not found.', 404)
+
+        cursor.execute('''
+            SELECT Matches.match_number, Matches.round_number, Matches.next_match,
+                Matches.player_1_id, p1.username AS player_1_name,
+                Matches.player_2_id, p2.username AS player_2_name,
+                Matches.winner_id, w.username AS winner_name
+            FROM Matches
+            LEFT JOIN Users p1 ON p1.user_id = Matches.player_1_id
+            LEFT JOIN Users p2 ON p2.user_id = Matches.player_2_id
+            LEFT JOIN Users w ON w.user_id = Matches.winner_id
+            WHERE Matches.tournament_id = ?
+            ORDER BY Matches.match_number
+        ''', (tournament_id,))
+        matches = get_results(cursor.fetchall())
+
+    total_rounds = max((match['round_number'] for match in matches), default=0)
+    for match in matches:
+        match['round_name'] = round_name(match['round_number'], total_rounds)
+
+    return jsonify({
+        'success': True,
+        'tournament': {key: tournament[key] for key in ('tournament_id', 'title', 'start_time', 'player_cap')},
+        'matches': matches,
+    })
+
+# Names a round the way players expect, e.g. "Final" instead of "Round 3"
+def round_name(round_number, total_rounds):
+    if round_number == total_rounds:
+        return 'Final'
+    if round_number == total_rounds - 1:
+        return 'Semifinal'
+    return f'Round {round_number}'
+
+# The logged in player's place in the bracket: their current match and opponent, or how their run ended.
+#   state is one of: 'not_in_bracket', 'waiting' (match set, opponent not decided yet), 'playing',
+#   'eliminated' or 'champion'
+@app.route("/api/my_match/<int:tournament_id>")
+@jwt_required()
+def my_match(tournament_id):
+    user_id = int(get_jwt_identity())
+
+    with closing(get_connection()) as connection:
+        cursor = connection.cursor()
+        if not get_tournament_row(cursor, tournament_id):
+            return fail('Tournament not found.', 404)
+
+        cursor.execute('SELECT MAX(round_number) FROM Matches WHERE tournament_id = ?', (tournament_id,))
+        total_rounds = cursor.fetchone()[0] or 0
+
+        # The furthest match the player has reached is the one that says where they are now
+        cursor.execute('''
+            SELECT * FROM Matches
+            WHERE tournament_id = ? AND (player_1_id = ? OR player_2_id = ?)
+            ORDER BY round_number DESC
+            LIMIT 1
+        ''', (tournament_id, user_id, user_id))
+        match = cursor.fetchone()
+
+        if not match:
+            return jsonify({'success': True, 'state': 'not_in_bracket'})
+
+        opponent_id = match['player_2_id'] if match['player_1_id'] == user_id else match['player_1_id']
+        opponent = None
+        if opponent_id is not None:
+            cursor.execute('SELECT username FROM Users WHERE user_id = ?', (opponent_id,))
+            row = cursor.fetchone()
+            opponent = {'user_id': opponent_id, 'username': row['username'] if row else 'Unknown'}
+
+    if match['winner_id'] is None:
+        state = 'playing' if opponent else 'waiting'
+    elif match['winner_id'] == user_id:
+        # Winners are moved into their next match, so a won match here should be the final.
+        # If it isn't, the next match just hasn't got them yet, so they're still waiting.
+        state = 'champion' if match['next_match'] is None else 'waiting'
+    else:
+        state = 'eliminated'
+
+    return jsonify({
+        'success': True,
+        'state': state,
+        'match_number': match['match_number'],
+        'round_number': match['round_number'],
+        'round_name': round_name(match['round_number'], total_rounds),
+        'opponent': opponent,
+    })
+
 ###################################
 # REGISTRATION APIS
 ###################################
@@ -812,45 +987,28 @@ def get_owned(page):
 @app.route('/api/get_dashboard_data/<int:tournament_id>')
 @jwt_required()
 def get_dashboard(tournament_id):
-    # Connect to database
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    # Get user
     current_user = int(get_jwt_identity())
 
-    # Get tournament from id and host id
-    cursor.execute('''
-        SELECT * FROM Tournament
-        WHERE Tournament.tournament_id = ? AND Tournament.host_user_id = ?
-    ''', (tournament_id, current_user))
-    tournament = cursor.fetchone()
+    # closing() makes sure the connection is closed on every return, including the error one
+    with closing(get_connection()) as connection:
+        cursor = connection.cursor()
 
-    # Throw an error if unable to fetch tournament (usually means the tournament doesn't belong to user)
-    if not tournament:
-        return {'success': False, 'msg': 'Tournament not found or you are not the host.'}, 404
+        # Get tournament from id and host id
+        cursor.execute('''
+            SELECT * FROM Tournament
+            WHERE Tournament.tournament_id = ? AND Tournament.host_user_id = ?
+        ''', (tournament_id, current_user))
+        tournament = cursor.fetchone()
 
-    # Fetch all participants
-    cursor.execute(''' 
-        SELECT Participants.*, Users.username FROM Participants
-        JOIN Users ON Participants.user_id = Users.user_id
-        WHERE tournament_id = ?
-        AND status <> 'withdrawn'
-        ORDER BY registration_time ASC
-    ''', (tournament_id,))
-    participants = get_results(cursor.fetchall())
+        # Unable to fetch tournament usually means it doesn't belong to the user
+        if not tournament:
+            return fail('Tournament not found or you are not the host.', 404)
 
-    # Fetch all matches
-    cursor.execute('''
-        SELECT * FROM Matches
-        WHERE tournament_id = ?
-    ''', (tournament_id,))
-    matches = get_results(cursor.fetchall())
+        participants = get_participants(cursor, tournament_id)
 
-    # Close connection
-    connection.close()
+        cursor.execute('SELECT * FROM Matches WHERE tournament_id = ?', (tournament_id,))
+        matches = get_results(cursor.fetchall())
 
-    # Get all the info from the queries
     return jsonify({
         'success': True,
         'tournament': dict(tournament),
@@ -858,174 +1016,125 @@ def get_dashboard(tournament_id):
         'matches': matches,
     }), 200
 
-# Allows host to declare the winner of a tournament match.
-# Only works when the tournament has started.
-@app.route('/api/declare_winner/<int:tournament_id>/<int:match_number>/<int:user_id>')
+# Allows host to declare the winner of a tournament match, then moves the winner into their next match.
+# Only works once the tournament has started, and only once per match.
+@app.route('/api/declare_winner/<int:tournament_id>/<int:match_number>/<int:user_id>', methods=['POST'])
 @jwt_required()
 def declare_winner(tournament_id, match_number, user_id):
-    # Check for ownership
     if not is_owner(int(get_jwt_identity()), tournament_id):
-        return {'success': False, 'msg': 'You do not own this tournament.'}
-    
-    # Check for participant
-    if not is_in_tournament(user_id, tournament_id):
-        return {'success': False, 'msg': 'User is not in tournament.'}
+        return fail('You do not own this tournament.', 403)
 
-    # Create connection
-    connection = get_connection()
-    cursor = connection.cursor()
+    # Everything below happens in one locked transaction, so two clicks at once can't both declare a winner
+    with write_transaction() as cursor:
+        tournament = get_tournament_row(cursor, tournament_id)
+        if datetime.datetime.now() < from_db_time(tournament['start_time']):
+            return fail('Tournament has not started.')
 
-    # Check if tournament has started
-    tournament = get_tournament_row(cursor, tournament_id)
-    if datetime.datetime.now() < from_db_time(tournament['start_time']):
-        return {'success': False, 'msg': 'Tournament has not started.'}
+        cursor.execute('SELECT * FROM Matches WHERE tournament_id = ? AND match_number = ?', (tournament_id, match_number))
+        match = cursor.fetchone()
+        if not match:
+            return fail('Match not found.', 404)
+        if match['winner_id'] is not None:
+            return fail('This match already has a winner.', 409)
 
-    # Start transaction
-    cursor.execute('BEGIN TRANSACTION')
+        # The winner has to be one of the two players in this match, not just anyone in the tournament
+        if user_id not in (match['player_1_id'], match['player_2_id']):
+            return fail('That player is not in this match.')
 
-    # Declare winner for match
-    cursor.execute('''
-        UPDATE Matches
-            SET winner_id = CASE WHEN winner_id IS NULL THEN ? ELSE winner_id END
-        WHERE tournament_id = ? AND match_number = ?
-    ''', (user_id, tournament_id, match_number))
+        cursor.execute('UPDATE Matches SET winner_id = ? WHERE tournament_id = ? AND match_number = ?',
+                       (user_id, tournament_id, match_number))
 
-    # Add winner to next match
+        # Move the winner into the first empty slot of the next match. The final has no next match.
+        changed = [match_number]
+        if match['next_match'] is not None:
+            cursor.execute('''
+                UPDATE Matches
+                    SET player_1_id = CASE WHEN player_1_id IS NULL THEN ? ELSE player_1_id END,
+                        player_2_id = CASE WHEN player_1_id IS NOT NULL AND player_2_id IS NULL THEN ? ELSE player_2_id END
+                WHERE tournament_id = ? AND match_number = ?
+            ''', (user_id, user_id, tournament_id, match['next_match']))
+            changed.append(match['next_match'])
 
-    next_match_string = "(SELECT next_match FROM Matches WHERE tournament_id = ? AND match_number = ?)"
-    cursor.execute('''
-        UPDATE Matches
-            SET player_1_id = CASE 
-                    WHEN player_1_id IS NULL THEN ?
-                    ELSE player_1_id END,
-                player_2_id = CASE
-                    WHEN player_1_id IS NOT NULL AND player_2_id IS NULL AND player_1_id <> ? THEN ?
-                    ELSE player_2_id END
-        WHERE match_number = ''' + next_match_string + ''' AND tournament_id = ?
-    ''', (user_id, user_id, user_id, tournament_id, match_number, tournament_id))
+        cursor.execute('SELECT * FROM Matches WHERE tournament_id = ? AND match_number IN (' + ','.join('?' * len(changed)) + ')',
+                       [tournament_id] + changed)
+        results = get_results(cursor.fetchall())
 
-    # Commit changes
-    connection.commit()
-
-    # Get matches to return then close connection
-    cursor.execute('''
-        SELECT * FROM Matches 
-        WHERE tournament_id = ? AND (match_number = ?
-        OR match_number = ''' + next_match_string + ''')
-    ''', (tournament_id, match_number, tournament_id, match_number))
-    results = get_results(cursor.fetchall())
-    connection.close()
-
-    return {'success': True, 'data': results}
+    return jsonify({'success': True, 'data': results, 'complete': match['next_match'] is None})
 
 # Next two APIs only work when the tournament hasn't started.
 
 # Allows host to swap the placement of two participants in the available start matches.
-@app.route('/api/swap_participants/<int:tournament_id>/<int:user_id_1>/<int:user_id_2>')
+@app.route('/api/swap_participants/<int:tournament_id>/<int:user_id_1>/<int:user_id_2>', methods=['POST'])
 @jwt_required()
 def swap_participants(tournament_id, user_id_1, user_id_2):
-    # Check for ownership
     if not is_owner(int(get_jwt_identity()), tournament_id):
-        return {'success': False, 'msg': 'You do not own this tournament.'}
-    
-    # Check for participants
+        return fail('You do not own this tournament.', 403)
+
     if not (is_in_tournament(user_id_1, tournament_id) and is_in_tournament(user_id_2, tournament_id)):
-        return {'success': False, 'msg': 'User is not in tournament.'}
+        return fail('User is not in tournament.')
 
-    # Start connection
-    connection = get_connection()
-    cursor = connection.cursor()
+    with write_transaction() as cursor:
+        tournament = get_tournament_row(cursor, tournament_id)
+        if datetime.datetime.now() >= from_db_time(tournament['start_time']):
+            return fail('Tournament has already started.')
 
-    # Check if tournament hasn't started
-    tournament = get_tournament_row(cursor, tournament_id)
-    if datetime.datetime.now() >= from_db_time(tournament['start_time']):
-        return {'success': False, 'msg': 'Tournament has already started.'}
+        # Swaps users. Checks if id is equal to user 1, then swaps to user 2 and vice versa.
+        # Keeps the id the same if neither condition is met
+        # Performs this action for both player_1_id and player_2_id
+        # Only performs this action on starting rounds [rounds that accepts registrations rather than winners]
+        cursor.execute('''
+            UPDATE Matches
+                SET player_1_id = CASE
+                        WHEN player_1_id = ? THEN ?
+                        WHEN player_1_id = ? THEN ?
+                        ELSE player_1_id END,
+                    player_2_id = CASE
+                        WHEN player_2_id = ? THEN ?
+                        WHEN player_2_id = ? THEN ?
+                        ELSE player_2_id END
+            WHERE tournament_id = ? AND accepts_registered > 0
+        ''',
+        (
+            user_id_1, user_id_2,
+            user_id_2, user_id_1,
+            user_id_1, user_id_2,
+            user_id_2, user_id_1,
+            tournament_id
+        ))
 
-    # Swaps users. Bit convoluted but whatever.
-    # Checks if id is equal to user 1, then swaps to user 2 and vice versa.
-    # Keeps the id the same if neither condition is met
-    # Performs this action for both player_1_id and player_2_id
-    # Only performs this action on starting rounds [rounds that accepts registrations rather than winners]
-    cursor.execute('''
-        UPDATE Matches
-            SET player_1_id = CASE
-                    WHEN player_1_id = ? THEN ?
-                    WHEN player_1_id = ? THEN ?
-                    ELSE player_1_id END,
-                player_2_id = CASE 
-                    WHEN player_2_id = ? THEN ?
-                    WHEN player_2_id = ? THEN ?
-                    ELSE player_2_id END
-        WHERE accepts_registered > 0
-    ''', 
-    (
-        user_id_1, user_id_2,
-        user_id_2, user_id_1,
-        user_id_1, user_id_2,
-        user_id_2, user_id_1
-    ))
+        cursor.execute('''
+            SELECT * FROM Matches
+            WHERE tournament_id = ? AND accepts_registered > 0
+            AND (player_1_id IN (?, ?) OR player_2_id IN (?, ?))
+        ''', (tournament_id, user_id_1, user_id_2, user_id_1, user_id_2))
+        results = get_results(cursor.fetchall())
 
-    # Commit changes
-    connection.commit()
-
-    # Get matches to return then close connection
-    cursor.execute('''
-        SELECT * FROM Matches 
-        WHERE tournament_id = ? AND accepts_registered > 0
-        AND ((player_1_id = ? OR player_2_id = ?) OR (player_1_id = ? OR player_2_id = ?))
-    ''', (tournament_id, user_id_1, user_id_1, user_id_2, user_id_2))
-    results = get_results(cursor.fetchall())
-    connection.close()
-
-    return {'success': True, 'data': results}
+    return jsonify({'success': True, 'data': results})
 
 # Force withdraws a registered user
-@app.route('/api/remove_participant/<int:tournament_id>/<int:user_id>')
+@app.route('/api/remove_participant/<int:tournament_id>/<int:user_id>', methods=['POST'])
 @jwt_required()
 def remove_participants(tournament_id, user_id):
-    # Check for ownership
     if not is_owner(int(get_jwt_identity()), tournament_id):
-        return {'success': False, 'msg': 'You do not own this tournament.'}
+        return fail('You do not own this tournament.', 403)
 
-    # Check for participant
     if not is_in_tournament(user_id, tournament_id):
-        return {'success': False, 'msg': 'User is not in tournament.'}
+        return fail('User is not in tournament.')
 
-    # Open connection
-    connection = get_connection()
-    cursor = connection.cursor()
+    # withdraw_user does the cutoff check (which is before the start) and its own transaction.
+    # It returns a (response, status) pair when it fails, so pass that error straight back.
+    withdraw_result = withdraw_user(tournament_id, user_id)
+    if isinstance(withdraw_result, tuple):
+        return withdraw_result
 
-    # Check if tournament hasn't started
-    tournament = get_tournament_row(cursor, tournament_id)
-    if datetime.datetime.now() >= from_db_time(tournament['start_time']):
-        return {'success': False, 'msg': 'Tournament has already started.'}
+    # Send back the updated bracket and lists
+    with closing(get_connection()) as connection:
+        cursor = connection.cursor()
+        cursor.execute('SELECT * FROM Matches WHERE tournament_id = ? AND accepts_registered > 0', (tournament_id,))
+        matches = get_results(cursor.fetchall())
+        participants = get_participants(cursor, tournament_id)
 
-    # Force withdraw
-    withdraw_success = withdraw_user(tournament_id, user_id)
-
-    if not withdraw_success:
-        return {'success': False, 'msg': 'An error occurred during withdrawl.'}
-
-    # Get matches to return
-    cursor.execute('''
-        SELECT * FROM Matches 
-        WHERE tournament_id = ? AND accepts_registered > 0
-    ''', (tournament_id,))
-    matches = get_results(cursor.fetchall())
-
-    # Get participants to return
-    cursor.execute(''' 
-        SELECT Participants.*, Users.username FROM Participants
-        JOIN Users ON Participants.user_id = Users.user_id
-        WHERE tournament_id = ?
-        AND status <> 'withdrawn'
-        ORDER BY registration_time ASC
-    ''', (tournament_id,))
-    participants = get_results(cursor.fetchall())
-
-    connection.close()
-    
-    return {'success': True, 'matches': matches, 'participants': participants}
+    return jsonify({'success': True, 'matches': matches, 'participants': participants})
 
 ##############################
 if __name__ == '__main__':

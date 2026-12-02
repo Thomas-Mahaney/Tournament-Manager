@@ -244,11 +244,12 @@ function enableDeclareWinner() {
                 authFetch(
                     '/api/declare_winner/' + dashboard_data.tournament.tournament_id 
                     + '/' + match.match_number
-                    + '/' + eval('match.player_' + id + '_id')
+                    + '/' + eval('match.player_' + id + '_id'),
+                    { method: 'POST' }
                 )
                 .then(result => {
                     // If successful, disable selection and update dashboard
-                    if (!result.ok) { return }
+                    if (!result.ok) { alert(result.data.msg || 'Could not declare the winner.'); return }
                     deselectParticipants()
                     updateMatchData(result.data.data)
                 })
@@ -286,11 +287,12 @@ function enableSwapPlayer() {
                     authFetch(
                         '/api/swap_participants/' + dashboard_data.tournament.tournament_id 
                         + '/' + player_id
-                        + '/' + swap_user.id
+                        + '/' + swap_user.id,
+                        { method: 'POST' }
                     )
                     .then(result => {
                         // If successful, disable selection and update dashboard
-                        if (!result.ok) { return }
+                        if (!result.ok) { alert(result.data.msg || 'Could not swap these players.'); return }
                         deselectParticipants()
                         updateMatchData(result.data.data)
                     })
@@ -327,10 +329,11 @@ function enableRemovePlayer() {
                 if (!confirm('Remove ' + text.textContent + '?')) { return; }
                 authFetch(
                     '/api/remove_participant/' + dashboard_data.tournament.tournament_id 
-                    + '/' + player_id
+                    + '/' + player_id,
+                    { method: 'POST' }
                 )
                 .then(result => {
-                    if (!result.ok) { return }
+                    if (!result.ok) { alert(result.data.msg || 'Could not remove this player.'); return }
 
                     // If successful, disable selection and update dashboard
                     deselectParticipants()
